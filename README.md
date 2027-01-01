@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.png" alt="vidscout banner" width="100%" />
+</p>
+
 # vidscout
 
 **Fast Rust CLI & AI agent skill for YouTube video search and multimodal extraction**  
