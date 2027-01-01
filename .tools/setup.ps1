@@ -34,13 +34,30 @@ $CargoExe = Join-Path $CargoHome 'bin\cargo.exe'
 $CacheDir = Join-Path $ToolsDir 'cache'
 $TmpDir = Join-Path $ToolsDir 'tmp'
 
-# Rust 부트스트랩은 build.ps1보다 먼저 경로를 쓰므로 여기서도 기존 링크를 거절한다.
+# Rust 부트스트랩은 build.ps1보다 먼저 경로를 쓰므로 여기서도 외부/디렉터리 링크를 거절한다.
+$RepoPrefix = [IO.Path]::GetFullPath($RepoRoot).TrimEnd([char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)) + [IO.Path]::DirectorySeparatorChar
 foreach ($candidate in @($ToolsDir, $RustRoot, $CargoHome, $RustupHome, $CargoExe, $CacheDir, $TmpDir)) {
     $forPath = $candidate
     while ($forPath -and -not $forPath.Equals($RepoRoot, [StringComparison]::OrdinalIgnoreCase)) {
         $item = Get-Item -LiteralPath $forPath -Force -ErrorAction SilentlyContinue
         if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "UNSAFE_REPARSE_POINT: $forPath"
+            $allowedInternalFileLink = $false
+            if (-not $item.PSIsContainer -and $item.Target) {
+                $rawTarget = @($item.Target)[0]
+                if ($rawTarget) {
+                    $resolvedTarget = if ([IO.Path]::IsPathRooted($rawTarget)) {
+                        [IO.Path]::GetFullPath($rawTarget)
+                    } else {
+                        [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetDirectoryName($forPath)) $rawTarget))
+                    }
+                    if ($resolvedTarget.StartsWith($RepoPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                        $allowedInternalFileLink = $true
+                    }
+                }
+            }
+            if (-not $allowedInternalFileLink) {
+                throw "UNSAFE_REPARSE_POINT: $forPath"
+            }
         }
         $forPath = [IO.Path]::GetDirectoryName($forPath)
     }

@@ -55,7 +55,25 @@ function Assert-SafeRepoPath {
     for ($itemPath = $full; -not $itemPath.Equals($root, $comparison); $itemPath = [IO.Path]::GetDirectoryName($itemPath)) {
         $item = Get-Item -LiteralPath $itemPath -Force -ErrorAction SilentlyContinue
         if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "UNSAFE_REPARSE_POINT(${Label}): $itemPath"
+            # 최신 rustup은 Developer Mode Windows에서 cargo.exe를 같은 디렉터리의 rustup.exe로 심볼릭 링크한다.
+            # 파일 심볼릭 링크의 대상이 저장소 내부일 때만 허용하고, 디렉터리 링크나 외부 링크는 거절한다.
+            $allowedInternalFileLink = $false
+            if (-not $item.PSIsContainer -and $item.Target) {
+                $rawTarget = @($item.Target)[0]
+                if ($rawTarget) {
+                    $resolvedTarget = if ([IO.Path]::IsPathRooted($rawTarget)) {
+                        [IO.Path]::GetFullPath($rawTarget)
+                    } else {
+                        [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetDirectoryName($itemPath)) $rawTarget))
+                    }
+                    if ($resolvedTarget.StartsWith($prefix, $comparison)) {
+                        $allowedInternalFileLink = $true
+                    }
+                }
+            }
+            if (-not $allowedInternalFileLink) {
+                throw "UNSAFE_REPARSE_POINT(${Label}): $itemPath"
+            }
         }
     }
 }
