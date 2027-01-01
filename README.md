@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="assets/banner.png" alt="vidscout banner" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg" />
+    <img alt="vidscout" src="assets/logo-light.svg" width="520" />
+  </picture>
 </p>
 
 # VidScout
