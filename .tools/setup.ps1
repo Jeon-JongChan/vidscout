@@ -61,8 +61,15 @@ function Download-File {
     }
     $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
     if (Test-Path -LiteralPath $curl -PathType Leaf) {
-        & $curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 --max-time 900 -o $Destination $Url
-        if ($LASTEXITCODE -ne 0) { throw "DOWNLOAD_FAILED($Url): curl exit=$LASTEXITCODE" }
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 --max-time 900 -o $Destination $Url
+            $rc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($rc -ne 0) { throw "DOWNLOAD_FAILED($Url): curl exit=$rc" }
     } else {
         $ProgressPreference = 'SilentlyContinue'
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -98,8 +105,16 @@ if (-not (Test-Path -LiteralPath $CargoExe -PathType Leaf)) {
         [Environment]::SetEnvironmentVariable('TMP', $TmpDir, 'Process')
         [Environment]::SetEnvironmentVariable('TMPDIR', $TmpDir, 'Process')
 
-        & $installer -y --no-modify-path --profile minimal --default-toolchain stable --default-host "x86_64-pc-windows-$RustAbi"
-        if ($LASTEXITCODE -ne 0) { throw "RUSTUP_INSTALL_FAILED: exit=$LASTEXITCODE" }
+        $prevEap = $ErrorActionPreference
+        try {
+            # rustup-init.exe는 정상 진행 로그를 stderr로 출력하므로 NativeCommandError 중단을 방지한다.
+            $ErrorActionPreference = 'Continue'
+            & $installer -y --no-modify-path --profile minimal --default-toolchain stable --default-host "x86_64-pc-windows-$RustAbi"
+            $rc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($rc -ne 0) { throw "RUSTUP_INSTALL_FAILED: exit=$rc" }
     } finally {
         foreach ($k in $keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
         Remove-Item -LiteralPath $installer, $shaFile -Force -ErrorAction SilentlyContinue

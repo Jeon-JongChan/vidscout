@@ -129,8 +129,15 @@ function Get-CachedDownload {
     try {
         $curl = if ($env:SystemRoot) { Join-Path $env:SystemRoot 'System32\curl.exe' } else { $null }
         if ($curl -and (Test-Path -LiteralPath $curl -PathType Leaf)) {
-            & $curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 --max-time 900 -o $part $Url
-            if ($LASTEXITCODE -ne 0) { throw "DOWNLOAD_FAILED(${Label}): curl exit=$LASTEXITCODE" }
+            $prevEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                & $curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 --max-time 900 -o $part $Url
+                $rc = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($rc -ne 0) { throw "DOWNLOAD_FAILED(${Label}): curl exit=$rc" }
         } else {
             $oldProgress = $ProgressPreference
             $oldTls = [Net.ServicePointManager]::SecurityProtocol
@@ -289,10 +296,14 @@ function Invoke-IsolatedCommand {
         [Environment]::SetEnvironmentVariable('PATH', (@($cargoBin, $PortableBin, $saved['PATH']) -join [IO.Path]::PathSeparator), 'Process')
 
         Push-Location $WorkingDirectory
+        $prevEap = $ErrorActionPreference
         try {
+            # cargo.exe는 Compiling 등 정상 진행 로그를 stderr로 출력하므로 NativeCommandError 중단을 방지한다.
+            $ErrorActionPreference = 'Continue'
             & $FilePath @Arguments | Out-Host
             return $LASTEXITCODE
         } finally {
+            $ErrorActionPreference = $prevEap
             Pop-Location
         }
     } finally {
