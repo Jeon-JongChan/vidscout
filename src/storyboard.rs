@@ -26,7 +26,7 @@ struct StoryboardFormat {
 /// 단일 스프라이트 조각 메타데이터.
 #[derive(Debug, Clone)]
 struct StoryboardFragment {
-    url: String,
+    url: Option<String>,
     duration_sec: Option<f64>,
 }
 
@@ -56,15 +56,42 @@ pub fn fetch_storyboard(
         return StoryboardOutcome::Unavailable;
     };
 
-    let schedule = compute_fragment_schedule(&board.fragments, meta.duration_sec);
+    let schedule = match compute_fragment_schedule(&board.fragments, meta.duration_sec) {
+        Ok(schedule) => schedule,
+        Err(err) => return StoryboardOutcome::Error(err),
+    };
     let mut sprites = Vec::new();
     let mut warnings = Vec::new();
     let mut first_error: Option<StageError> = None;
 
+    // 모든 조각의 길이를 알아도 영상 전체를 덮는다는 보장은 없다.
+    // 반환 시각을 임의로 늘리지 않고 유효 구간만 partial로 보존한다(밀리초 반올림 허용).
+    let known_span = board.fragments.iter().try_fold(0.0, |sum, fragment| {
+        fragment.duration_sec.map(|duration| sum + duration)
+    });
+    if let (Some(span), Some(total)) = (known_span, meta.duration_sec) {
+        if span + 0.001 < total {
+            warnings.push(StageError::new(
+                "visual", "INCOMPLETE_STORYBOARD_TIMING",
+                format!("스토리보드 조각은 {span:.3}초까지만 덮습니다 (영상 길이 {total:.3}초)."),
+            ));
+        }
+    }
+
     for (idx, frag) in board.fragments.iter().enumerate() {
         let (start_sec, end_sec, approximate) = schedule[idx];
 
-        let resp = match http_get(&frag.url, cfg.timeout, 16 * 1024 * 1024, exec, "visual") {
+        // URL이 없는 조각도 원래 슬롯과 길이를 차지한다. 다음 스프라이트를 당기지 않는다.
+        let Some(url) = frag.url.as_deref() else {
+            let err = StageError::with_index(
+                "visual", "MISSING_URL",
+                format!("스프라이트 {}의 URL이 없습니다.", idx + 1), idx,
+            );
+            first_error.get_or_insert_with(|| err.clone());
+            warnings.push(err);
+            continue;
+        };
+        let resp = match http_get(url, cfg.timeout, 16 * 1024 * 1024, exec, "visual") {
             Ok(r) => r,
             Err(e) => {
                 if first_error.is_none() {
@@ -101,7 +128,7 @@ pub fn fetch_storyboard(
             continue;
         }
 
-        let ext = detect_image_ext(&frag.url, resp.header("content-type"));
+        let ext = detect_image_ext(url, resp.header("content-type"));
         let filename = format!("sprite-{:03}.{}", idx + 1, ext);
         let out_path = run_dir.join(&filename);
         if let Err(e) = fs::write(&out_path, &resp.body) {
@@ -149,10 +176,34 @@ pub fn fetch_storyboard(
 fn compute_fragment_schedule(
     fragments: &[StoryboardFragment],
     total_duration: Option<f64>,
-) -> Vec<(Option<f64>, Option<f64>, Option<bool>)> {
+) -> Result<Vec<(Option<f64>, Option<f64>, Option<bool>)>, StageError> {
     // 이미 확정된 구간은 그대로 두고, 남은 시간만 길이가 불명인 조각끼리 나눈다.
     let known: f64 = fragments.iter().filter_map(|f| f.duration_sec).sum();
     let unknown = fragments.iter().filter(|f| f.duration_sec.is_none()).count();
+    let timing_error = || StageError::new(
+        "visual", "INVALID_STORYBOARD_TIMING",
+        "스토리보드 조각 길이가 영상 길이와 불일치하거나 유효한 시간표를 계산할 수 없습니다.",
+    );
+    if !known.is_finite() || total_duration.is_some_and(|total| {
+        known > total + 1e-9 || (unknown > 0 && known >= total)
+    }) {
+        return Err(timing_error());
+    }
+
+    let bounded_end = |start: f64, duration: f64| -> Result<f64, StageError> {
+        let end = start + duration;
+        if !end.is_finite() || end <= start || total_duration.is_some_and(|total| end > total + 1e-9) {
+            Err(timing_error())
+        } else {
+            Ok(end)
+        }
+    };
+
+    // 반올림 오차가 마지막 스프라이트를 실제 영상 끝보다 뒤로 보내지 않도록 제한한다.
+    let display_time = |time: f64| {
+        let rounded = if (time * 1000.0).is_finite() { round3(time) } else { time };
+        total_duration.map_or(rounded, |total| rounded.min(total))
+    };
     let estimate = total_duration
         .filter(|d| unknown > 0 && d.is_finite() && *d > known)
         .map(|d| (d - known) / unknown as f64);
@@ -163,17 +214,17 @@ fn compute_fragment_schedule(
     for frag in fragments {
         match (cursor, frag.duration_sec) {
             (Some(s), Some(dur)) if dur.is_finite() && dur > 0.0 => {
-                let e = s + dur;
+                let e = bounded_end(s, dur)?;
                 cursor = Some(e);
                 let approx = if any_approx { Some(true) } else { None };
-                out.push((Some(round3(s)), Some(round3(e)), approx));
+                out.push((Some(display_time(s)), Some(display_time(e)), approx));
             }
             (Some(s), _) => {
                 if let Some(est) = estimate {
                     any_approx = true;
-                    let e = s + est;
+                    let e = bounded_end(s, est)?;
                     cursor = Some(e);
-                    out.push((Some(round3(s)), Some(round3(e)), Some(true)));
+                    out.push((Some(display_time(s)), Some(display_time(e)), Some(true)));
                 } else {
                     cursor = None;
                     out.push((None, None, None));
@@ -184,7 +235,7 @@ fn compute_fragment_schedule(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// 전체 구간을 덮는 저비용 스토리보드 포맷 하나를 선택한다.
@@ -220,24 +271,13 @@ fn select_low_cost_board(raw: &Value) -> Option<StoryboardFormat> {
             continue;
         }
 
-        let mut fragments = Vec::new();
-        for frag in frag_arr {
-            if let Some(url) = frag.get("url").and_then(Value::as_str) {
-                if !url.trim().is_empty() {
-                    let duration_sec = frag
-                        .get("duration")
-                        .and_then(Value::as_f64)
-                        .filter(|d| d.is_finite() && *d > 0.0);
-                    fragments.push(StoryboardFragment {
-                        url: url.trim().to_string(),
-                        duration_sec,
-                    });
-                }
-            }
-        }
-        if fragments.is_empty() {
-            continue;
-        }
+        // 누락 URL이 있어도 메타데이터 배열의 인덱스와 길이는 그대로 보존한다.
+        let fragments = frag_arr.iter().map(|frag| StoryboardFragment {
+            url: frag.get("url").and_then(Value::as_str).map(str::trim)
+                .filter(|url| !url.is_empty()).map(str::to_owned),
+            duration_sec: frag.get("duration").and_then(Value::as_f64)
+                .filter(|d| d.is_finite() && *d > 0.0),
+        }).collect();
 
         let width = f.get("width").and_then(Value::as_u64).unwrap_or(160);
         let height = f.get("height").and_then(Value::as_u64).unwrap_or(90);
@@ -259,7 +299,8 @@ fn select_low_cost_board(raw: &Value) -> Option<StoryboardFormat> {
             .width
             .saturating_mul(c.height)
             .saturating_mul(c.fragments.len() as u64);
-        (cost, c.fragments.len(), c.format_id.clone())
+        // 다운로드 가능한 후보를 우선한다. 전부 누락된 보드만 있으면 추출 단계에서 명시적 오류.
+        (c.fragments.iter().all(|fragment| fragment.url.is_none()), cost, c.fragments.len(), c.format_id.clone())
     });
     candidates.into_iter().next()
 }
@@ -307,11 +348,11 @@ mod tests {
     #[test]
     fn schedule_preserves_timestamps_and_propagates_approximate() {
         let frags = vec![
-            StoryboardFragment { url: "u1".into(), duration_sec: None },
-            StoryboardFragment { url: "u2".into(), duration_sec: Some(10.0) },
-            StoryboardFragment { url: "u3".into(), duration_sec: Some(10.0) },
+            StoryboardFragment { url: Some("u1".into()), duration_sec: None },
+            StoryboardFragment { url: Some("u2".into()), duration_sec: Some(10.0) },
+            StoryboardFragment { url: Some("u3".into()), duration_sec: Some(10.0) },
         ];
-        let sched = compute_fragment_schedule(&frags, Some(30.0));
+        let sched = compute_fragment_schedule(&frags, Some(30.0)).unwrap();
         assert_eq!(sched[0], (Some(0.0), Some(10.0), Some(true)));
         assert_eq!(sched[1], (Some(10.0), Some(20.0), Some(true)));
         assert_eq!(sched[2], (Some(20.0), Some(30.0), Some(true)));

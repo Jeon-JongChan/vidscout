@@ -1,0 +1,109 @@
+name: Release Windows binary
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify tag matches Cargo.toml version
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $cargoToml = Get-Content -Raw -LiteralPath 'Cargo.toml'
+          $m = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $m.Success) { throw 'Failed to parse version from Cargo.toml' }
+          $expectedTag = "v$($m.Groups[1].Value)"
+          if ($tag -ne $expectedTag) {
+            throw "Tag mismatch: tag=$tag, Cargo.toml expects=$expectedTag"
+          }
+          Write-Host "Version verified: $tag"
+
+      - name: Build and verify portable bundle
+        shell: powershell
+        run: |
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          .\.tools\setup.ps1 -RustAbi msvc
+
+      - name: Run locked Rust unit tests
+        shell: powershell
+        run: |
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          .\.tools\build.ps1 -Action test -Case unit -Offline
+
+      - name: Package release archive and SHA256SUMS
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $distDir = Join-Path $PWD 'dist'
+          $stageDir = Join-Path $distDir 'stage'
+          New-Item -ItemType Directory -Path (Join-Path $stageDir '.agents\skills\vidscout') -Force | Out-Null
+
+          $exe = '.\.tools\portable\bin\vidscout.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            throw "Missing built binary: $exe"
+          }
+          Copy-Item -LiteralPath $exe -Destination (Join-Path $stageDir 'vidscout.exe')
+          Copy-Item -LiteralPath 'README.md' -Destination (Join-Path $stageDir 'README.md')
+          Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $stageDir 'LICENSE')
+          Copy-Item -LiteralPath '.agents\skills\vidscout\SKILL.md' -Destination (Join-Path $stageDir '.agents\skills\vidscout\SKILL.md')
+
+          $zipName = "vidscout-$tag-windows-x64.zip"
+          $zipPath = Join-Path $distDir $zipName
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+          [IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $zipPath)
+
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path $distDir 'SHA256SUMS.txt'
+          [IO.File]::WriteAllText($sumsPath, "$hash  $zipName`n", [Text.UTF8Encoding]::new($false))
+          Get-Content -LiteralPath $sumsPath
+
+      - name: Publish GitHub Release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $zipPath = "dist\vidscout-$tag-windows-x64.zip"
+          $sumsPath = 'dist\SHA256SUMS.txt'
+
+          $ghArgs = @('release', 'create', $tag, $zipPath, $sumsPath, '--title', $tag, '--generate-notes')
+          if ($tag -match '-') {
+            $ghArgs += '--prerelease'
+          }
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & gh release view $tag 1>$null 2>$null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($releaseExists) {
+            & gh release upload $tag $zipPath $sumsPath --clobber
+          } else {
+            & gh @ghArgs
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "GitHub Release publish failed with exit code $LASTEXITCODE"
+          }

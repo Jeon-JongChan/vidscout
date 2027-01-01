@@ -8,6 +8,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::types::StageError;
 
+/// Shared configuration keys/defaults are also published by the discovery contract.
+pub const TIMEOUT_ENV: &str = "VIDSCOUT_TIMEOUT_MS";
+pub const STT_TIMEOUT_ENV: &str = "VIDSCOUT_STT_TIMEOUT_MS";
+pub const MAX_TRANSFER_ENV: &str = "VIDSCOUT_MAX_TRANSFER_BYTES";
+pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+pub const DEFAULT_STT_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_MAX_TRANSFER_BYTES: u64 = 1_073_741_824;
+
 /// 외부 도구 종류. 기능을 실행할 때 필요한 도구만 지연 검증한다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
@@ -53,6 +61,9 @@ pub struct RuntimeConfig {
     pub timeout: Duration,
     /// 로컬 Whisper STT 전용 제한 시간 (기본 300초).
     pub stt_timeout: Duration,
+    /// Global media-transfer budget (bytes) for a single request.
+    pub max_transfer_bytes: u64,
+    config_error: Option<StageError>,
 }
 
 impl RuntimeConfig {
@@ -62,16 +73,21 @@ impl RuntimeConfig {
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
-        let timeout_ms = env::var("VIDSCOUT_TIMEOUT_MS")
+        let timeout_ms = env::var(TIMEOUT_ENV)
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(60_000);
-        let stt_timeout_ms = env::var("VIDSCOUT_STT_TIMEOUT_MS")
+            .unwrap_or(DEFAULT_TIMEOUT_MS);
+        let stt_timeout_ms = env::var(STT_TIMEOUT_ENV)
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(300_000);
+            .unwrap_or(DEFAULT_STT_TIMEOUT_MS);
+        let max = read_positive_u64(MAX_TRANSFER_ENV, DEFAULT_MAX_TRANSFER_BYTES);
+        let (max_transfer_bytes, config_error) = match max {
+            Ok(n) => (n, None),
+            Err(err) => (DEFAULT_MAX_TRANSFER_BYTES, Some(err)),
+        };
         Self {
             exe_dir,
             ytdlp_env: read_non_empty_env(ToolKind::YtDlp.env_key()),
@@ -80,11 +96,13 @@ impl RuntimeConfig {
             whisper_model_env: read_non_empty_env(ToolKind::WhisperModel.env_key()),
             timeout: Duration::from_millis(timeout_ms),
             stt_timeout: Duration::from_millis(stt_timeout_ms),
+            max_transfer_bytes,
+            config_error,
         }
     }
 
     /// 테스트용 명시적 설정 생성자.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn with_paths(
         exe_dir: PathBuf,
         ytdlp: Option<PathBuf>,
@@ -100,8 +118,14 @@ impl RuntimeConfig {
             whisper_env: whisper,
             whisper_model_env: whisper_model,
             timeout,
-            stt_timeout: Duration::from_secs(300),
+            stt_timeout: Duration::from_millis(DEFAULT_STT_TIMEOUT_MS),
+            max_transfer_bytes: DEFAULT_MAX_TRANSFER_BYTES,
+            config_error: None,
         }
+    }
+
+    pub fn validate(&self) -> Result<(), StageError> {
+        self.config_error.clone().map_or(Ok(()), Err)
     }
 
     /// 필요한 외부 도구/모델 경로를 해석하고 존재 여부를 확인한다.
@@ -232,4 +256,13 @@ fn read_non_empty_env(key: &str) -> Option<PathBuf> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+}
+
+fn read_positive_u64(key: &str, default: u64) -> Result<u64, StageError> {
+    match env::var(key) {
+        Err(env::VarError::NotPresent) => Ok(default),
+        Ok(value) => value.trim().parse::<u64>().ok().filter(|v| *v > 0)
+            .ok_or_else(|| StageError::new("config", "INVALID_CONFIG", format!("{key} must be a positive integer (bytes)."))),
+        Err(_) => Err(StageError::new("config", "INVALID_CONFIG", format!("{key} must be a positive integer (bytes)."))),
+    }
 }

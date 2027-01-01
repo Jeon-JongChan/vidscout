@@ -5,6 +5,8 @@ mod captions;
 mod capture;
 mod cli;
 mod config;
+mod discovery;
+mod doctor;
 mod http;
 mod metadata;
 mod prep;
@@ -32,9 +34,31 @@ fn main() {
             println!("vidscout {}", env!("CARGO_PKG_VERSION"));
             return;
         }
+        Ok(CliCommand::Help { command }) => {
+            println!("{}", discovery::help(command.as_deref()));
+            return;
+        }
+        Ok(CliCommand::Schema) => {
+            println!("{}", discovery::schema(elapsed()));
+            return;
+        }
         Ok(cmd) => {
             let cfg = RuntimeConfig::from_env();
             let exec = SystemProcessRunner::new();
+            if !matches!(cmd, CliCommand::Doctor { .. }) {
+                if let Err(error) = cfg.validate() {
+                    let name = match &cmd {
+                        CliCommand::Search { .. } => "search",
+                        CliCommand::Transcript { .. } => "transcript",
+                        CliCommand::Visual { .. } => "visual",
+                        CliCommand::AnalyzePrep { .. } => "analyze-prep",
+                        _ => "cli",
+                    };
+                    let outcome = prep::error_outcome(name, elapsed(), error);
+                    println!("{}", outcome.json);
+                    std::process::exit(outcome.exit_code);
+                }
+            }
             prep::execute_command(cmd, &cfg, &exec, elapsed)
         }
         Err((name, err)) => prep::error_outcome(&name, elapsed(), err),

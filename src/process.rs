@@ -21,11 +21,7 @@ pub struct CommandOutput {
     /// 표준 오류 (바이트 제한 내).
     pub stderr: Vec<u8>,
     /// 표준 출력이 상한으로 잘렸는지 여부.
-    #[allow(dead_code)]
     pub stdout_truncated: bool,
-    /// 표준 오류가 상한으로 잘렸는지 여부.
-    #[allow(dead_code)]
-    pub stderr_truncated: bool,
 }
 
 /// 프로세스 실행 실패 사유.
@@ -216,14 +212,13 @@ impl CommandExecutor for SystemProcessRunner {
         };
 
         let (stdout, stdout_truncated) = out_handle.join().unwrap_or_default();
-        let (stderr, stderr_truncated) = err_handle.join().unwrap_or_default();
+        let (stderr, _) = err_handle.join().unwrap_or_default();
 
         Ok(CommandOutput {
             exit_code: status.code().unwrap_or(-1),
             stdout,
             stderr,
             stdout_truncated,
-            stderr_truncated,
         })
     }
 

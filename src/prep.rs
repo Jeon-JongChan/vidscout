@@ -15,7 +15,7 @@ use crate::search::run_search;
 use crate::storyboard::{fetch_storyboard, StoryboardOutcome};
 use crate::stt::transcribe_audio;
 use crate::types::{
-    ArtifactResponse, ResponseStatus, StageError, TranscriptInfo, VisualOutput, SCHEMA_VERSION,
+    ArtifactResponse, ResponseStatus, SearchResponse, StageError, TranscriptInfo, VisualOutput, SCHEMA_VERSION,
 };
 
 /// 프로세스 종료 부작용 없이 반환하는 단일 명령 실행 결과.
@@ -35,7 +35,10 @@ pub fn execute_command(
     elapsed_ms: impl Fn() -> u128,
 ) -> CommandOutcome {
     match cmd {
-        CliCommand::Version => unreachable!("--version은 main에서 선처리됨"),
+        CliCommand::Version | CliCommand::Help { .. } | CliCommand::Schema =>
+            unreachable!("discovery is handled by main"),
+        CliCommand::Doctor { load_model } =>
+            crate::doctor::run_doctor(cfg, exec, load_model, elapsed_ms),
         CliCommand::Search { query, limit } => {
             let resp = run_search(&query, limit, cfg, exec, elapsed_ms);
             serialize_outcome(&resp, resp.status.exit_code())
@@ -262,7 +265,7 @@ fn extract_transcript_or_stt(
 ) -> Result<TranscriptInfo, StageError> {
     let info = match extract_captions(meta, run_dir, cfg, exec) {
         CaptionOutcome::Found(info) => info,
-        CaptionOutcome::Absent => transcribe_audio(&meta.url, run_dir, cfg, exec)?,
+        CaptionOutcome::Absent => transcribe_audio(&meta.url, meta.duration_sec, run_dir, cfg, exec)?,
         CaptionOutcome::Error(err) => return Err(err),
     };
     if !verify_file_non_empty(&info.path) {
@@ -384,6 +387,19 @@ pub fn serialize_outcome<T: serde::Serialize>(value: &T, exit_code: i32) -> Comm
 
 /// 작업 시작 전 오류 응답을 `CommandOutcome`으로 생성한다.
 pub fn error_outcome(command: &str, elapsed_ms: u128, err: StageError) -> CommandOutcome {
+    if command == "search" {
+        return serialize_outcome(&SearchResponse {
+            schema_version: SCHEMA_VERSION, command: command.to_string(),
+            status: ResponseStatus::Error, elapsed_ms, results: Vec::new(),
+            errors: vec![err],
+        }, 1);
+    }
+    if command == "doctor" {
+        return serialize_outcome(&serde_json::json!({
+            "schema_version": SCHEMA_VERSION, "command":"doctor", "status":"error",
+            "elapsed_ms":elapsed_ms, "checks":[], "errors":[err]
+        }), 1);
+    }
     let resp = ArtifactResponse::error(command, elapsed_ms, err);
     serialize_outcome(&resp, resp.status.exit_code())
 }

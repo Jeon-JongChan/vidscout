@@ -11,7 +11,7 @@ use std::thread;
 
 use crate::cli::RawCaptureOptions;
 use crate::config::{normalize_path, RuntimeConfig, ToolKind};
-use crate::range::{RangeSource, BLOCK};
+use crate::range::{RangeSource, TransferBudget, BLOCK};
 use crate::metadata::VideoMetadata;
 use crate::process::{CommandExecutor, ExecOptions, ToolRunner};
 use crate::types::{round3, CellInfo, StageError, VisualOutput};
@@ -220,6 +220,10 @@ pub fn run_stream_capture(
         )
     })?;
     let plan = resolve_capture_plan(duration, raw_opts)?;
+    if cfg.max_transfer_bytes == 0 {
+        return Err(StageError::new("visual", "INVALID_CONFIG", "VIDSCOUT_MAX_TRANSFER_BYTES는 양의 u64여야 합니다."));
+    }
+    let budget = TransferBudget::new(cfg.max_transfer_bytes);
 
     // 필요한 도구 사전 확인 (네트워크 요청 전 검증)
     let _ = cfg.resolve_tool(ToolKind::YtDlp, "visual")?;
@@ -228,6 +232,18 @@ pub fn run_stream_capture(
     let mut warnings = Vec::new();
     let (stream_url, mut stream_height) =
         resolve_direct_stream(&meta.url, plan.profile, cfg, exec)?;
+    // 동일 권한과 선택 옵션으로만 최대 한 번 직링크를 다시 조회한다.
+    // HTTP 403은 만료라고 추정하지 않는다. 초기 probe도 같은 예산을 공유한다.
+    let mut refreshed = false;
+    let source = match RangeSource::open(&stream_url, cfg.timeout, exec, &budget) {
+        Err(e) if e.code == "SIGNATURE_EXPIRED" => {
+            refreshed = true;
+            let (fresh_url, fresh_h) = resolve_direct_stream(&meta.url, plan.profile, cfg, exec)?;
+            stream_height = fresh_h;
+            RangeSource::open(&fresh_url, cfg.timeout, exec, &budget)?
+        }
+        other => other?,
+    };
 
     if plan.profile == CaptureProfile::Zoom {
         if let Some(h) = stream_height {
@@ -240,8 +256,6 @@ pub fn run_stream_capture(
             }
         }
     }
-
-    let source = RangeSource::open(&stream_url, cfg.timeout, exec)?;
 
     // 개별 프레임 PNG 임시 디렉터리
     let frames_dir = run_dir.join("frames");
@@ -260,14 +274,24 @@ pub fn run_stream_capture(
         })
         .collect();
 
-    if !expired_indices.is_empty() {
-        if let Ok((new_url, new_h)) = resolve_direct_stream(&meta.url, plan.profile, cfg, exec) {
-            stream_height = new_h.or(stream_height);
-            if let Ok(fresh) = RangeSource::open(&new_url, cfg.timeout, exec) {
-                for idx in expired_indices {
-                    results[idx] = capture_single_frame(&fresh, &plan, idx, &frames_dir, cfg, exec);
-                }
+    let denied = results.iter().any(|r| matches!(r, Err(e) if e.code == "HTTP_403"));
+    if !refreshed && !denied && !expired_indices.is_empty() {
+        let retry = (|| {
+            let (new_url, new_h) = resolve_direct_stream(&meta.url, plan.profile, cfg, exec)?;
+            let fresh = RangeSource::open(&new_url, cfg.timeout, exec, &budget)?;
+            if fresh.size() != source.size() || matches!((stream_height, new_h), (Some(a), Some(b)) if a != b) {
+                return Err(StageError::new("visual", "STREAM_CHANGED", "직링크 갱신 후 영상 크기 또는 해상도가 달라졌습니다."));
             }
+            // 실패한 이전 프레임 파일이 있어도 덮어쓰지 않는다.
+            let retry_dir = frames_dir.join("retry");
+            fs::create_dir(&retry_dir).map_err(|e| StageError::new("visual", "IO_ERROR", format!("재시도 폴더 생성 실패: {e}")))?;
+            for &idx in &expired_indices {
+                results[idx] = capture_single_frame(&fresh, &plan, idx, &retry_dir, cfg, exec);
+            }
+            Ok::<(), StageError>(())
+        })();
+        if let Err(error) = retry {
+            for idx in expired_indices { results[idx] = Err(error.clone()); }
         }
     }
 
@@ -321,13 +345,7 @@ pub fn run_stream_capture(
     }
 
     if captured_count == 0 {
-        return Err(errors.into_iter().find(|e| e.code != "LOW_RES_FALLBACK").unwrap_or_else(|| {
-            StageError::new(
-                "visual",
-                "CAPTURE_FAILED",
-                "유효한 캡처 프레임이 하나도 없습니다.",
-            )
-        }));
+        return Err(select_capture_failure(errors));
     }
 
     // 시트별 타일 합성 (단 한 번 JPEG 인코딩) 및 시트별 실제 이미지 유효성 검증
@@ -370,9 +388,29 @@ pub fn run_stream_capture(
             sheets,
             cells,
             full_range: plan.full_range,
+            transfer: budget.snapshot(),
         },
         errors,
         partial,
+    })
+}
+
+/// 시트가 없으면 기존 단일 오류 계약을 유지하되 권한 차단과 예산 소진을 숨기지 않는다.
+/// 같은 종류가 여러 개일 때 첫 프레임의 오류와 인덱스를 보존한다.
+fn select_capture_failure(errors: Vec<StageError>) -> StageError {
+    let budget = errors.iter().find(|e| e.code == "TRANSFER_BUDGET_EXCEEDED");
+    if let Some(denied) = errors.iter().find(|e| e.code == "HTTP_403") {
+        let mut primary = denied.clone();
+        if let Some(budget) = budget {
+            primary.message.push_str(&format!(" | {}: {}", budget.code, budget.message));
+        }
+        return primary;
+    }
+    if let Some(budget) = budget {
+        return budget.clone();
+    }
+    errors.into_iter().find(|e| e.code != "LOW_RES_FALLBACK").unwrap_or_else(|| {
+        StageError::new("visual", "CAPTURE_FAILED", "유효한 캡처 프레임이 하나도 없습니다.")
     })
 }
 
@@ -522,12 +560,9 @@ fn capture_single_frame(
             &ExecOptions::new(cfg.timeout),
             "visual",
             |exit, msg| {
-                let lower = msg.to_ascii_lowercase();
-                let code = if lower.contains("403") || lower.contains("410") || lower.contains("expired") {
-                    "SIGNATURE_EXPIRED"
-                } else {
-                    "FRAME_CAPTURE_ERROR"
-                };
+                // FFmpeg only receives a local proxy URL. Only the proxy's actual
+                // classified upstream response may trigger a renewal, not stderr text.
+                let code = "FRAME_CAPTURE_ERROR";
                 let text = if msg.is_empty() {
                     format!("프레임 {} 캡처 실패 (exit {})", idx, exit)
                 } else {
@@ -611,6 +646,46 @@ fn compose_sheet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame_error(code: &str, message: &str, index: usize) -> StageError {
+        StageError::with_index("visual", code, message, index)
+    }
+
+    #[test]
+    fn complete_failure_prioritizes_access_denial_and_keeps_budget_details() {
+        let warning = StageError::new("visual", "LOW_RES_FALLBACK", "low resolution");
+        let expiry = frame_error("SIGNATURE_EXPIRED", "gone (410)", 0);
+        let denied = frame_error("HTTP_403", "access denied (403)", 1);
+        let budget = frame_error("TRANSFER_BUDGET_EXCEEDED", "reserved 42 / 42 bytes; next 2 bytes", 2);
+        for order in [vec![warning.clone(), expiry.clone(), denied.clone(), budget.clone()],
+                      vec![budget.clone(), expiry.clone(), denied.clone(), warning.clone()]] {
+            let selected = select_capture_failure(order);
+            assert_eq!(selected.code, "HTTP_403");
+            assert_eq!(selected.index, Some(1));
+            assert!(selected.message.contains("access denied (403)"));
+            assert!(selected.message.contains("TRANSFER_BUDGET_EXCEEDED"));
+            assert!(selected.message.contains("42 / 42 bytes"));
+        }
+    }
+
+    #[test]
+    fn complete_failure_preserves_budget_over_unrelated_capture_errors() {
+        let expired = frame_error("SIGNATURE_EXPIRED", "gone", 0);
+        let missing = frame_error("FRAME_MISSING", "missing", 1);
+        let budget = frame_error("TRANSFER_BUDGET_EXCEEDED", "reserved 42 / 42 bytes", 2);
+        let selected = select_capture_failure(vec![expired, missing, budget.clone()]);
+        assert_eq!(selected, budget);
+    }
+
+    #[test]
+    fn complete_failure_keeps_legacy_fallback_for_other_errors() {
+        let warning = StageError::new("visual", "LOW_RES_FALLBACK", "low resolution");
+        let first = frame_error("FRAME_MISSING", "first", 0);
+        let second = frame_error("RANGE_UNSUPPORTED", "second", 1);
+        assert_eq!(select_capture_failure(vec![warning.clone(), first.clone(), second]), first);
+        assert_eq!(select_capture_failure(vec![warning]).code, "CAPTURE_FAILED");
+        assert_eq!(select_capture_failure(vec![]).code, "CAPTURE_FAILED");
+    }
 
     #[test]
     fn reference_table_all_rows() {

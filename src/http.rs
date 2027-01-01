@@ -72,8 +72,12 @@ pub fn read_range(
     } else {
         return Err(StageError::new("visual", "INVALID_URL", "HTTP(S) 영상 주소가 필요합니다."));
     };
-    if matches!(resp.status, 403 | 410) {
-        return Err(StageError::new("visual", "SIGNATURE_EXPIRED", "영상 직링크가 만료되었습니다."));
+    if resp.status == 403 {
+        // 403 alone does not prove expiry. Do not refresh a denied resource.
+        return Err(StageError::new("visual", "HTTP_403", "영상 접근이 차단되었습니다 (HTTP 403)."));
+    }
+    if resp.status == 410 {
+        return Err(StageError::new("visual", "SIGNATURE_EXPIRED", "영상 직링크를 더 이상 사용할 수 없습니다 (HTTP 410)."));
     }
     let total = resp.header("content-range").and_then(|s| matching_total(s, start, end));
     if let Some(total) = total {
@@ -199,6 +203,39 @@ fn http_get_plain(
         });
     }
 
+    // Ordinary GET success must contain an entire body. Preserve HTTP denial/error
+    // status without consuming its potentially large payload. Range requests retain
+    // the special Content-Range and sentinel validation in read_range.
+    if !close_on_non_206 {
+        if !(200..300).contains(&status) {
+            return Ok(HttpResponse { status, headers, body: Vec::new() });
+        }
+        if headers.iter().any(|(k, v)| k == "transfer-encoding" && !v.eq_ignore_ascii_case("identity")) {
+            return Err(StageError::new(stage, "HTTP_ERROR", "직접 HTTP 요청의 전송 인코딩을 안전하게 해석할 수 없습니다."));
+        }
+        let declared = ordinary_content_length(&headers, stage)?;
+        if declared.is_some_and(|n| n > max_bytes) || leftover.len() > max_bytes
+            || declared.is_some_and(|n| leftover.len() > n) {
+            return Err(incomplete_body(stage));
+        }
+        let mut body = leftover.to_vec();
+        loop {
+            if declared == Some(body.len()) { break; }
+            // For close-delimited bodies, read one sentinel byte at the limit.
+            let room = declared.unwrap_or(max_bytes.saturating_add(1)) - body.len();
+            let count = room.min(byte_buf.len());
+            if count == 0 { break; }
+            match stream.read(&mut byte_buf[..count]) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&byte_buf[..n]),
+                Err(e) => return Err(StageError::new(stage, "NETWORK_ERROR", format!("본문 수신 실패: {e}"))),
+            }
+            if body.len() > max_bytes { return Err(incomplete_body(stage)); }
+        }
+        validate_ordinary_body(&headers, body.len(), max_bytes, stage)?;
+        return Ok(HttpResponse { status, headers, body });
+    }
+
     let mut body = Vec::new();
     let take = leftover.len().min(max_bytes);
     body.extend_from_slice(&leftover[..take]);
@@ -238,6 +275,30 @@ fn http_get_plain(
     })
 }
 
+// Reject malformed/conflicting lengths rather than treating them as an absent length.
+fn ordinary_content_length(headers: &[(String, String)], stage: &str) -> Result<Option<usize>, StageError> {
+    let mut length = None;
+    for (_, raw) in headers.iter().filter(|(k, _)| k == "content-length") {
+        let raw = raw.trim();
+        let n = raw.parse::<usize>().ok().filter(|_| !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| incomplete_body(stage))?;
+        if length.is_some_and(|old| old != n) { return Err(incomplete_body(stage)); }
+        length = Some(n);
+    }
+    Ok(length)
+}
+
+fn incomplete_body(stage: &str) -> StageError {
+    StageError::new(stage, "HTTP_ERROR", "응답 본문 길이가 제한을 초과하거나 선언된 길이와 일치하지 않습니다.")
+}
+
+fn validate_ordinary_body(headers: &[(String, String)], actual: usize, limit: usize, stage: &str) -> Result<(), StageError> {
+    if actual > limit || ordinary_content_length(headers, stage)?.is_some_and(|n| n != actual) {
+        return Err(incomplete_body(stage));
+    }
+    Ok(())
+}
+
 /// `https://` 요청을 시스템 내장 `curl.exe`(Schannel)로 실행한다.
 fn http_get_via_curl(
     url: &str,
@@ -272,15 +333,31 @@ fn http_get_via_curl(
         .run(curl_path, &args, &opts)
         .map_err(|e| StageError::new(stage, e.code(), e.message()))?;
 
-    if out.exit_code != 0 {
-        if range_spec.is_some() && out.exit_code == 63 {
+    // With --max-filesize, curl may exit 63 after emitting response headers,
+    // before the body of a large 403/410 response. Preserve the status first.
+    // For a Range request keep one extra byte to detect oversized responses.
+    let parsed = parse_curl_response(&out.stdout, max_bytes.saturating_add(1), stage);
+    if let Ok(response) = &parsed {
+        if matches!(response.status, 403 | 410) {
+            return Ok(response.clone());
+        }
+    }
+    if out.exit_code != 0 || out.stdout_truncated {
+        if range_spec.is_some() && (out.exit_code == 63 || out.stdout_truncated) {
             return Err(StageError::new("visual", "RANGE_UNSUPPORTED", "요청한 크기보다 큰 응답을 차단했습니다."));
+        }
+        if range_spec.is_none() && (matches!(out.exit_code, 18 | 63) || out.stdout_truncated) {
+            return Err(incomplete_body(stage));
         }
         let msg = redact_secrets(&String::from_utf8_lossy(&out.stderr));
         return Err(StageError::new(stage, "NETWORK_ERROR", msg));
     }
 
-    parse_curl_response(&out.stdout, max_bytes, stage)
+    let response = parsed?;
+    if range_spec.is_none() && (200..300).contains(&response.status) {
+        validate_ordinary_body(&response.headers, response.body.len(), max_bytes, stage)?;
+    }
+    Ok(response)
 }
 
 /// `curl -L -i` 출력에서 리다이렉트(301/302 등) 중간 헤더 블록을 모두 건너뛰고
@@ -362,6 +439,47 @@ fn parse_http_headers(raw: &[u8], stage: &str) -> Result<(u16, Vec<(String, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loopback_response(headers: &str, body: &[u8], limit: usize) -> Result<HttpResponse, StageError> {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/fixture", listener.local_addr().unwrap());
+        let response = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{headers}\r\n");
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() { break; }
+                }
+                let _ = socket.write_all(response.as_bytes()).and_then(|_| socket.write_all(body));
+            });
+            http_get_plain(&url, None, Duration::from_secs(2), limit, false, "transcript")
+        })
+    }
+
+    #[test]
+    fn ordinary_get_rejects_announced_body_over_limit() {
+        let error = loopback_response("Content-Length: 8\r\n", b"abcdefgh", 4).unwrap_err();
+        assert_eq!(error.code, "HTTP_ERROR");
+    }
+
+    #[test]
+    fn ordinary_get_rejects_early_eof() {
+        let error = loopback_response("Content-Length: 8\r\n", b"abcd", 16).unwrap_err();
+        assert_eq!(error.code, "HTTP_ERROR");
+    }
+
+    #[test]
+    fn ordinary_get_checks_close_delimited_limit_and_exact_boundaries() {
+        assert_eq!(loopback_response("", b"abcd", 4).unwrap().body, b"abcd");
+        assert_eq!(loopback_response("Content-Length: 4\r\n", b"abcd", 4).unwrap().body, b"abcd");
+        let error = loopback_response("", b"abcde", 4).unwrap_err();
+        assert_eq!(error.code, "HTTP_ERROR");
+    }
 
     #[test]
     fn curl_redirect_uses_final_status_and_body() {

@@ -1,0 +1,26 @@
+name: Windows portable checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and verify pinned portable tools
+        shell: powershell
+        run: |
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          .\.tools\setup.ps1 -RustAbi msvc
+      - name: Run locked Rust unit tests
+        shell: powershell
+        run: |
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          .\.tools\build.ps1 -Action test -Case unit -Offline

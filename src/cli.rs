@@ -10,6 +10,12 @@ use crate::types::StageError;
 pub enum CliCommand {
     /// `--version` / `-V`.
     Version,
+    /// Plain text help, independent of runtime configuration.
+    Help { command: Option<String> },
+    /// Machine-readable interface and result contract.
+    Schema,
+    /// Local dependency checks; model loading is optional and may be slow.
+    Doctor { load_model: bool },
     /// `vidscout search <query> [--limit N]`.
     Search { query: String, limit: usize },
     /// `vidscout transcript <url> [--out DIR]`.
@@ -79,8 +85,25 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, (String, StageError)> {
         ));
     };
 
-    match first.as_str() {
+    let command = first.as_str();
+    let known = ["search", "transcript", "visual", "analyze-prep", "doctor", "schema"];
+    if args.len() == 1 && matches!(command, "--help" | "-h" | "help") {
+        return Ok(CliCommand::Help { command: None });
+    }
+    if args.len() == 2 && command == "help" && known.contains(&args[1].as_str()) {
+        return Ok(CliCommand::Help { command: Some(args[1].clone()) });
+    }
+    if args.len() == 2 && known.contains(&command) && matches!(args[1].as_str(), "--help" | "-h") {
+        return Ok(CliCommand::Help { command: Some(first.clone()) });
+    }
+    match command {
         "--version" | "-V" => Ok(CliCommand::Version),
+        "schema" | "--schema" if args.len() == 1 => Ok(CliCommand::Schema),
+        "doctor" if args.len() == 1 || (args.len() == 2 && args[1] == "--load-model") =>
+            Ok(CliCommand::Doctor { load_model: args.len() == 2 }),
+        "doctor" => Err(("doctor".into(), StageError::new("doctor", "INVALID_INPUT",
+            "Usage: vidscout doctor [--load-model]"))),
+
         "search" => parse_search(&args[1..]).map_err(|e| ("search".to_string(), e)),
         "transcript" => parse_transcript(&args[1..]).map_err(|e| ("transcript".to_string(), e)),
         "visual" => parse_visual(&args[1..]).map_err(|e| ("visual".to_string(), e)),
@@ -420,79 +443,53 @@ fn parse_analyze_prep(args: &[String]) -> Result<CliCommand, StageError> {
 
 /// 단일 YouTube 영상 URL인지 검증한다. 재생목록·라이브·비-YouTube 호스트를 거절한다.
 pub fn validate_youtube_url(raw: &str, stage: &str) -> Result<(), StageError> {
-    let trimmed = raw.trim();
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .ok_or_else(|| {
-            StageError::new(
-                stage,
-                "INVALID_URL",
-                "URL은 http:// 또는 https://로 시작해야 합니다.",
-            )
-        })?;
-
-    let (host_port, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let host = host_port
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let is_yt = matches!(
-        host.as_str(),
-        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "youtu.be"
-    );
-    if !is_yt {
-        return Err(StageError::new(
-            stage,
-            "INVALID_URL",
-            format!("지원하지 않는 호스트입니다: {}", host),
-        ));
+    let invalid = || StageError::new(stage, "INVALID_URL", "유효한 단일 YouTube 영상 URL이 아닙니다.");
+    // Accept only known authorities and simple paths. In particular, a port/user-info
+    // combination or a backslash cannot turn a trusted-looking host into another host.
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
+        return Err(invalid());
     }
-
-    let path = path_and_query
-        .split('?')
-        .next()
-        .unwrap_or("/")
-        .to_ascii_lowercase();
-    if path.starts_with("/playlist") {
-        return Err(StageError::new(
-            stage,
-            "UNSUPPORTED_URL",
-            "재생목록 전체 URL은 지원하지 않습니다.",
-        ));
+    let rest = raw.strip_prefix("https://").or_else(|| raw.strip_prefix("http://"))
+        .ok_or_else(invalid)?;
+    let (authority, path_query) = rest.split_once('/').ok_or_else(invalid)?;
+    let host = authority.to_ascii_lowercase();
+    if !matches!(host.as_str(), "youtube.com" | "www.youtube.com" | "m.youtube.com" | "youtu.be") {
+        return Err(invalid());
     }
-    if path.starts_with("/live") {
-        return Err(StageError::new(
-            stage,
-            "UNSUPPORTED_URL",
-            "실시간 방송 URL은 지원하지 않습니다.",
-        ));
+    let path_query = path_query.split('#').next().unwrap_or("");
+    let (path, query) = path_query.split_once('?').unwrap_or((path_query, ""));
+    if path == "playlist" || path.starts_with("playlist/") || path == "live" || path.starts_with("live/") {
+        return Err(StageError::new(stage, "UNSUPPORTED_URL", "재생목록 전체 또는 실시간 방송 URL은 지원하지 않습니다."));
     }
-
-    let has_video = if host == "youtu.be" {
-        path.len() > 1
-    } else if path == "/watch" {
-        path_and_query
-            .split('?')
-            .nth(1)
-            .map(|q| q.split('&').any(|kv| kv.starts_with("v=") && kv.len() > 2))
-            .unwrap_or(false)
+    // Avoid encoded/duplicate selectors; unrelated ordinary query parameters are harmless.
+    let mut video_values = query.split('&').filter_map(|kv| {
+        let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
+        (key == "v").then_some(value)
+    });
+    if query.split('&').any(|kv| kv.split('=').next().is_some_and(|key| key.contains('%'))) {
+        return Err(invalid());
+    }
+    let id = if host == "youtu.be" {
+        if video_values.next().is_some() { return Err(invalid()); }
+        path
+    } else if path == "watch" {
+        let value = video_values.next().ok_or_else(invalid)?;
+        if video_values.next().is_some() { return Err(invalid()); }
+        value
+    } else if let Some(id) = path.strip_prefix("shorts/") {
+        if video_values.next().is_some() { return Err(invalid()); }
+        id
     } else {
-        path.starts_with("/shorts/") && path.len() > "/shorts/".len()
+        return Err(invalid());
     };
-
-    if !has_video {
-        return Err(StageError::new(
-            stage,
-            "INVALID_URL",
-            "유효한 단일 YouTube 영상 URL이 아닙니다.",
-        ));
-    }
+    if !is_valid_video_id(id) { return Err(invalid()); }
     Ok(())
+}
+
+/// Keep the existing lightweight identifier range (6–20 ASCII identifier bytes);
+/// provider metadata determines whether an actual video is available.
+pub(crate) fn is_valid_video_id(id: &str) -> bool {
+    (6..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// 옵션 뒤에 따라오는 인자 값을 꺼낸다.

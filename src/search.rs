@@ -101,6 +101,13 @@ pub fn parse_search_json(raw: &[u8]) -> (Vec<SearchResult>, Vec<StageError>) {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let channel = entry
+            .get("channel")
+            .or_else(|| entry.get("uploader"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let view_count = entry.get("view_count").and_then(Value::as_u64);
         let duration_sec = entry
             .get("duration")
@@ -111,6 +118,7 @@ pub fn parse_search_json(raw: &[u8]) -> (Vec<SearchResult>, Vec<StageError>) {
         match url {
             Some(u) => results.push(SearchResult {
                 title,
+                channel,
                 view_count,
                 duration_sec,
                 url: u,
@@ -128,29 +136,46 @@ pub fn parse_search_json(raw: &[u8]) -> (Vec<SearchResult>, Vec<StageError>) {
 
 /// 항목의 `webpage_url` → `url` → 유효한 영상 ID(`id`) 순으로 단일 URL을 구성한다.
 fn resolve_entry_url(entry: &Value) -> Option<String> {
-    for field in ["webpage_url", "url"] {
+    use crate::cli::{is_valid_video_id, validate_youtube_url};
+    if !crate::metadata::is_supported_video_metadata(entry) {
+        return None;
+    }
+    for field in ["webpage_url", "url", "id"] {
         if let Some(raw) = entry.get(field).and_then(Value::as_str) {
-            let trimmed = raw.trim();
-            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                return Some(trimmed.to_string());
+            let raw = raw.trim();
+            if validate_youtube_url(raw, "search").is_ok() {
+                return Some(raw.to_string());
             }
-            if is_valid_video_id(trimmed) {
-                return Some(format!("https://www.youtube.com/watch?v={}", trimmed));
+            if is_valid_video_id(raw) {
+                return Some(format!("https://www.youtube.com/watch?v={raw}"));
             }
         }
     }
-    entry
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| is_valid_video_id(id))
-        .map(|id| format!("https://www.youtube.com/watch?v={}", id))
+    None
 }
 
-/// YouTube 영상 ID 형식을 간단히 확인한다 (영숫자·`-`·`_`, 6~20자).
-fn is_valid_video_id(id: &str) -> bool {
-    (6..=20).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_followable_candidates_and_falls_back_to_valid_id() {
+        let input = serde_json::json!({"entries":[
+            {"title":"fallback","channel":"DevChannel","webpage_url":"https://invalid.example/broken","url":"https://youtu.be/example0001"},
+            {"title":"fallback id","uploader":"IndieDev","webpage_url":"https://www.youtube.com/playlist?list=PL1","id":"example0002"},
+            {"title":"bad candidate","url":"https://www.youtube.com/playlist?list=PL1"},
+            {"title":"untrusted","url":"https://www.youtube.com:443@outside.invalid/watch?v=example0003"},
+            {"title":"live","id":"example0004","live_status":"is_live"},
+            {"title":"playlist","_type":"playlist","id":"example0005"},
+            {"title":"bad id","id":"abc"},
+            {"title":"foreign provider","ie_key":"OtherProvider","id":"example0006"}
+        ]});
+        let (results, errors) = parse_search_json(&serde_json::to_vec(&input).unwrap());
+        assert_eq!(results.iter().map(|r|r.url.as_str()).collect::<Vec<_>>(),
+            vec!["https://youtu.be/example0001","https://www.youtube.com/watch?v=example0002"]);
+        assert_eq!(results[0].channel.as_deref(), Some("DevChannel"));
+        assert_eq!(results[1].channel.as_deref(), Some("IndieDev"));
+        assert_eq!(errors.len(),6);
+        assert!(errors.iter().all(|e|e.code=="MISSING_URL"));
+    }
 }

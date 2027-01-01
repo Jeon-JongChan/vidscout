@@ -34,6 +34,18 @@ $CargoExe = Join-Path $CargoHome 'bin\cargo.exe'
 $CacheDir = Join-Path $ToolsDir 'cache'
 $TmpDir = Join-Path $ToolsDir 'tmp'
 
+# Rust 부트스트랩은 build.ps1보다 먼저 경로를 쓰므로 여기서도 기존 링크를 거절한다.
+foreach ($candidate in @($ToolsDir, $RustRoot, $CargoHome, $RustupHome, $CargoExe, $CacheDir, $TmpDir)) {
+    $forPath = $candidate
+    while ($forPath -and -not $forPath.Equals($RepoRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        $item = Get-Item -LiteralPath $forPath -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "UNSAFE_REPARSE_POINT: $forPath"
+        }
+        $forPath = [IO.Path]::GetDirectoryName($forPath)
+    }
+}
+
 foreach ($d in @($CacheDir, $TmpDir)) {
     if (-not (Test-Path -LiteralPath $d)) {
         New-Item -ItemType Directory -Path $d -Force | Out-Null
@@ -49,21 +61,20 @@ function Download-File {
     }
     $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
     if (Test-Path -LiteralPath $curl -PathType Leaf) {
-        & $curl -fsSL --retry 3 --retry-delay 2 -o $Destination $Url
+        & $curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 --max-time 900 -o $Destination $Url
         if ($LASTEXITCODE -ne 0) { throw "DOWNLOAD_FAILED($Url): curl exit=$LASTEXITCODE" }
     } else {
         $ProgressPreference = 'SilentlyContinue'
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         Invoke-WebRequest -Uri $Url -OutFile $Destination -UseBasicParsing -MaximumRedirection 12
     }
-    try { Unblock-File -LiteralPath $Destination -ErrorAction SilentlyContinue } catch {}
 }
 
 # 1. 격리된 포터블 Rust 도구체인 설치 (이미 있으면 재사용)
 if (-not (Test-Path -LiteralPath $CargoExe -PathType Leaf)) {
     Write-Host "[setup] Installing portable Rust (x86_64-pc-windows-$RustAbi) into .tools/.build/rust ..."
     $baseUrl = 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe'
-    $installer = Join-Path $TmpDir 'rustup-init.exe'
+    $installer = Join-Path $TmpDir ("rustup-init-" + [Guid]::NewGuid().ToString('N') + '.exe')
     $shaFile = "$installer.sha256"
 
     Download-File -Url "$baseUrl.sha256" -Destination $shaFile
@@ -73,6 +84,7 @@ if (-not (Test-Path -LiteralPath $CargoExe -PathType Leaf)) {
     Download-File -Url $baseUrl -Destination $installer
     $actualSha = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
     if ($actualSha -ine $expectedSha) { throw "SHA256_MISMATCH: expected=$expectedSha actual=$actualSha" }
+    try { Unblock-File -LiteralPath $installer -ErrorAction SilentlyContinue } catch {}
 
     # 현재 셸 환경을 오염시키지 않도록 설치 동안만 임시 적용 후 복원한다.
     $keys = @('RUSTUP_HOME', 'CARGO_HOME', 'RUSTUP_INIT_SKIP_PATH_CHECK', 'TEMP', 'TMP', 'TMPDIR')
@@ -102,10 +114,14 @@ if ($LASTEXITCODE -ne 0) { throw "SETUP_TOOLS_FAILED: exit=$LASTEXITCODE" }
 
 # 3. 릴리스 빌드 및 전체 번들 검증
 if (-not $SkipBuild) {
-    & $BuildScript -Action build
+    & $BuildScript -Action build -SkipTools
     if ($LASTEXITCODE -ne 0) { throw "BUILD_FAILED: exit=$LASTEXITCODE" }
     & $BuildScript -Action verify
     if ($LASTEXITCODE -ne 0) { throw "VERIFY_FAILED: exit=$LASTEXITCODE" }
 }
 
+$PortableExe = Join-Path $ToolsDir 'portable\bin\vidscout.exe'
 Write-Output "SETUP_OK: $RepoRoot"
+Write-Output "TIP: To use vidscout from other workspaces, set `$env:VIDSCOUT_EXE = '$PortableExe'"
+
+$global:LASTEXITCODE = 0

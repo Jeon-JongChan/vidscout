@@ -1,8 +1,11 @@
-# .tools/ 는 setup.ps1, build.ps1, plan/ 만 Git에 포함하고 나머지는 전부 제외
+# .tools/는 포터블 부트스트랩·빌드 스크립트만 버전 관리
 .tools/*
 !.tools/setup.ps1
 !.tools/build.ps1
-!.tools/plan/
+
+# 로컬 작업 문서 및 테스트 전용 폴더 제외
+.docs/
+tests/
 
 # Rust 빌드 산출물 및 백업·디버그 심볼
 /target/
@@ -25,6 +28,7 @@ desktop.ini
 *~
 *.bak
 *.orig
+.mcp-trash/
 
 # 실행 결과, 로그, 임시·부분 다운로드 파일
 runs/

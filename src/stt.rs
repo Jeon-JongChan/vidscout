@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::Path;
 
+use crate::captions::{parse_vtt, write_timing};
 use crate::config::{normalize_path, RuntimeConfig, ToolKind};
 use crate::process::{sanitized_stderr, CommandExecutor, ExecOptions, ToolRunner};
 use crate::types::{StageError, TranscriptInfo};
@@ -11,6 +12,7 @@ use crate::types::{StageError, TranscriptInfo};
 /// 합본 영상 폴백은 사용하지 않으며, 무음·모델 부재·오디오 없음·전사 실패를 구분한다.
 pub fn transcribe_audio(
     url: &str,
+    duration_sec: Option<f64>,
     run_dir: &Path,
     cfg: &RuntimeConfig,
     exec: &dyn CommandExecutor,
@@ -54,8 +56,9 @@ pub fn transcribe_audio(
         audio_wav.to_string_lossy().to_string(),
     ];
 
+    // 긴 영상의 오디오 다운로드·WAV 변환이 일반 타임아웃(60초)에 걸리지 않도록 STT 타임아웃을 적용한다.
     let pipe_out = exec
-        .run_pipe(&ytdlp, &ytdlp_args, &ffmpeg, &ffmpeg_args, &ExecOptions::new(cfg.timeout))
+        .run_pipe(&ytdlp, &ytdlp_args, &ffmpeg, &ffmpeg_args, &ExecOptions::new(cfg.stt_timeout))
         .map_err(|e| StageError::new("stt", e.code(), e.message()))?;
 
     if pipe_out.producer_exit != 0 {
@@ -102,6 +105,7 @@ pub fn transcribe_audio(
 
     let speech_prefix = run_dir.join("speech");
     let speech_txt = run_dir.join("speech.txt");
+    let speech_vtt = run_dir.join("speech.vtt");
     // Windows whisper-cli(C++ fopen)가 한글·공백 포함 모델 경로를 열지 못하는 문제를 피하기 위해
     // 모델 디렉터리를 작업 디렉터리로 두고 파일명만 -m으로 전달한다.
     let (model_arg, model_cwd) = match (model.parent(), model.file_name()) {
@@ -121,6 +125,7 @@ pub fn transcribe_audio(
         "-otxt".to_string(),
         "-of".to_string(),
         speech_prefix.to_string_lossy().to_string(),
+        "-ovtt".to_string(),
     ];
 
     let mut w_opts = ExecOptions::new(cfg.stt_timeout);
@@ -160,12 +165,31 @@ pub fn transcribe_audio(
         StageError::new("stt", "IO_ERROR", format!("transcript.txt 저장 실패: {}", e))
     })?;
 
+    // whisper-cli가 VTT를 함께 생성한 경우에만 선택적으로 transcript.tsv를 만든다.
+    let timing_path = try_build_whisper_timing(&speech_vtt, run_dir, duration_sec);
+
     Ok(TranscriptInfo {
         source: "whisper".to_string(),
         language: None,
         path: normalize_path(&transcript_path),
-        timing_path: None,
+        timing_path,
     })
+}
+
+/// Whisper가 생성한 `speech.vtt`가 유효하면 `transcript.tsv`로 저장하고 경로를 반환한다.
+fn try_build_whisper_timing(
+    speech_vtt: &Path,
+    run_dir: &Path,
+    duration_sec: Option<f64>,
+) -> Option<String> {
+    let raw_vtt = fs::read(speech_vtt).ok()?;
+    let cues = parse_vtt(&raw_vtt, duration_sec).ok()?;
+    if cues.is_empty() {
+        return None;
+    }
+    let timing_path = run_dir.join("transcript.tsv");
+    write_timing(&timing_path, &cues).ok()?;
+    Some(normalize_path(&timing_path))
 }
 
 /// Whisper 전사 원문에서 비발화·효과음 표기(`[GUNSHOTS]`, `(music)`, `*sigh*`, `♪...♪` 등)와
@@ -309,5 +333,19 @@ mod tests {
             filter_speech_transcript(loop_text).unwrap(),
             "thank you now parry"
         );
+    }
+
+    #[test]
+    fn builds_whisper_timing_tsv_when_vtt_exists() {
+        let tmp = std::env::temp_dir().join(format!("vidscout-stt-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let vtt = tmp.join("speech.vtt");
+        fs::write(&vtt, "WEBVTT\n\n00:00:01.000 --> 00:00:03.250\nparry flash\n").unwrap();
+        let path = try_build_whisper_timing(&vtt, &tmp, Some(10.0)).unwrap();
+        let tsv = fs::read_to_string(&path).unwrap();
+        assert!(tsv.contains("1.000\t3.250\tparry flash"), "{tsv}");
+        assert!(try_build_whisper_timing(&tmp.join("missing.vtt"), &tmp, Some(10.0)).is_none());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -75,6 +75,9 @@ impl StageError {
 pub struct SearchResult {
     /// 영상 제목.
     pub title: String,
+    /// 채널 또는 업로더 이름 (알 수 없으면 생략).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
     /// 조회수. 미상인 경우 `null` (0으로 추정하지 않음).
     pub view_count: Option<u64>,
     /// 영상 길이(초). 미상인 경우 `null`.
@@ -100,6 +103,17 @@ pub struct SearchResponse {
     pub errors: Vec<StageError>,
 }
 
+/// 영상 메타데이터에 포함된 단일 챕터 구간.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChapterInfo {
+    /// 챕터 시작 시각(초).
+    pub start_sec: f64,
+    /// 챕터 종료 시각(초).
+    pub end_sec: f64,
+    /// 챕터 제목.
+    pub title: String,
+}
+
 /// 파일 생성 명령(`transcript`, `visual`, `analyze-prep`)의 대상 영상 정보.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoInfo {
@@ -107,6 +121,9 @@ pub struct VideoInfo {
     pub url: String,
     /// 영상 길이(초). 미상인 경우 `null`.
     pub duration_sec: Option<f64>,
+    /// 메타데이터에 포함된 챕터 목록 (없으면 생략).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chapters: Vec<ChapterInfo>,
 }
 
 /// 텍스트 추출 결과 메타데이터.
@@ -159,6 +176,17 @@ pub struct CellInfo {
     pub missing: Option<bool>,
 }
 
+/// 보수적 원본 Range 요청 예산과 검증된 206 응답 본문 집계.
+/// 요청 전에 모든 요청 바이트를 예약하고 실패·갱신에도 돌려받지 않는다.
+/// 헤더, TLS/리다이렉트, 실패한 응답 본문, 메타데이터·자막·STT 전송은 집계하지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferStats {
+    pub limit_bytes: u64,
+    pub reserved_bytes: u64,
+    pub validated_bytes: u64,
+    pub requests: u64,
+}
+
 /// 시각 추출 결과 (스트리밍 캡처 또는 고속 스토리보드).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
@@ -190,6 +218,8 @@ pub enum VisualOutput {
         cells: Vec<CellInfo>,
         /// 전체 영상 구간 스캔 여부 (에이전트 재사용 판단용).
         full_range: bool,
+        /// 이 호출에서 원본 Range 요청에 한정한 계측. 전체 네트워크 바이트가 아니다.
+        transfer: TransferStats,
     },
     /// 유튜브 내장 스토리보드 스프라이트 결과.
     #[serde(rename = "fast-storyboard")]

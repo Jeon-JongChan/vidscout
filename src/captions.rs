@@ -25,10 +25,10 @@ pub enum CaptionOutcome {
 
 /// 단일 자막 큐.
 #[derive(Debug, Clone, PartialEq)]
-struct VttCue {
-    start_sec: f64,
-    end_sec: f64,
-    text: String,
+pub(crate) struct VttCue {
+    pub(crate) start_sec: f64,
+    pub(crate) end_sec: f64,
+    pub(crate) text: String,
 }
 
 /// 단일 자막 후보.
@@ -89,7 +89,7 @@ pub fn extract_captions(
             continue;
         }
 
-        let cues = match parse_vtt(&resp.body) {
+        let cues = match parse_vtt(&resp.body, meta.duration_sec) {
             Ok(cues) => cues,
             Err(e) => {
                 // 파싱 불가를 빈 본문으로 취급하지 않고 판정 실패로 기록한다.
@@ -238,7 +238,7 @@ fn lang_priority(lang: &str, orig_lang: Option<&str>) -> u8 {
 }
 
 /// 빈 응답과 해석 실패를 구분하고 각 자막의 원래 시각을 보존한다.
-fn parse_vtt(raw: &[u8]) -> Result<Vec<VttCue>, StageError> {
+pub(crate) fn parse_vtt(raw: &[u8], duration_sec: Option<f64>) -> Result<Vec<VttCue>, StageError> {
     let text = std::str::from_utf8(strip_utf8_bom(raw)).map_err(|e| {
         StageError::new("transcript", "PARSE_ERROR", format!("VTT UTF-8 오류: {}", e))
     })?;
@@ -258,11 +258,11 @@ fn parse_vtt(raw: &[u8]) -> Result<Vec<VttCue>, StageError> {
         ));
     }
 
-    parse_vtt_cues(&normalized)
+    parse_vtt_cues(&normalized, duration_sec)
 }
 
 /// 표시 시각을 보존한 자막을 한 줄씩 기록한다. 본문의 탭과 줄바꿈은 정리된 상태다.
-fn write_timing(path: &Path, cues: &[VttCue]) -> std::io::Result<()> {
+pub(crate) fn write_timing(path: &Path, cues: &[VttCue]) -> std::io::Result<()> {
     use std::io::{BufWriter, Write};
     let mut file = BufWriter::new(fs::File::create_new(path)?);
     writeln!(file, "start_sec\tend_sec\ttext")?;
@@ -272,9 +272,21 @@ fn write_timing(path: &Path, cues: &[VttCue]) -> std::io::Result<()> {
     file.flush()
 }
 
+/// 큐 또는 부가 블록 안의 원시 타이밍 구분자는 빈 줄 누락 등 구문 오류다.
+/// 이 검사는 태그 제거와 엔티티 복원보다 먼저 하므로 --&gt; 같은 본문 표현은 보존된다.
+fn reject_embedded_timing_separator(line: &str) -> Result<(), StageError> {
+    if line.contains("-->") {
+        return Err(StageError::new(
+            "transcript", "PARSE_ERROR",
+            "VTT 블록의 빈 줄이 누락되었거나 본문에 이스케이프되지 않은 타임코드 구분자가 있습니다.",
+        ));
+    }
+    Ok(())
+}
+
 /// 정규화된 WebVTT 본문에서 타임코드가 포함된 큐들을 추출한다.
 /// `-->`가 포함된 깨진 타임코드 행을 빈 본문으로 삼키지 않고 파싱 오류로 반환한다.
-fn parse_vtt_cues(text: &str) -> Result<Vec<VttCue>, StageError> {
+fn parse_vtt_cues(text: &str, duration_sec: Option<f64>) -> Result<Vec<VttCue>, StageError> {
     let mut cues = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
@@ -289,6 +301,7 @@ fn parse_vtt_cues(text: &str) -> Result<Vec<VttCue>, StageError> {
         }
         if line == "NOTE" || line.starts_with("NOTE ") || matches!(line, "STYLE" | "REGION") {
             while i < lines.len() && !lines[i].trim().is_empty() {
+                reject_embedded_timing_separator(lines[i])?;
                 i += 1;
             }
             continue;
@@ -304,16 +317,30 @@ fn parse_vtt_cues(text: &str) -> Result<Vec<VttCue>, StageError> {
             return Err(StageError::new("transcript", "PARSE_ERROR", "시간 정보가 없는 VTT 본문입니다."));
         }
         in_header = false;
-        let Some((start_sec, end_sec)) = parse_timestamp_range(line) else {
+        let Some((start_sec, mut end_sec)) = parse_timestamp_range(line) else {
             return Err(StageError::new(
                 "transcript",
                 "PARSE_ERROR",
                 format!("유효하지 않은 VTT 타임스탬프 행입니다: {}", line),
             ));
         };
+        // yt-dlp duration은 정수 초 내림값이라 마지막 큐가 1초 이내로 넘길 수 있다.
+        // 시작 시각이 영상 안이고 끝 시각이 1초 이내 초과면 길이에 맞추고, 명백한 범위 초과는 거절한다.
+        if let Some(duration) = duration_sec {
+            if start_sec >= duration || end_sec > duration + 1.0 {
+                return Err(StageError::new(
+                    "transcript", "PARSE_ERROR",
+                    format!("VTT 큐 종료 시각({end_sec:.3}초)이 영상 길이를 초과했습니다."),
+                ));
+            }
+            if end_sec > duration {
+                end_sec = duration;
+            }
+        }
         i += 1;
         let mut buf = Vec::new();
         while i < lines.len() && !lines[i].trim().is_empty() {
+            reject_embedded_timing_separator(lines[i])?;
             let cleaned = clean_cue_line(lines[i]);
             if !cleaned.is_empty() {
                 buf.push(cleaned);
@@ -384,6 +411,10 @@ fn longest_word_overlap(prev: &[String], curr: &[&str]) -> usize {
 /// `HH:MM:SS.mmm --> HH:MM:SS.mmm` 또는 `MM:SS.mmm --> MM:SS.mmm` 라인을 파싱한다.
 fn parse_timestamp_range(line: &str) -> Option<(f64, f64)> {
     let (lhs, rhs) = line.split_once("-->")?;
+    // 뒤쪽은 종료 시각과 큐 설정만 올 수 있다. 추가 시간행을 설정처럼 무시하지 않는다.
+    if rhs.contains("-->") {
+        return None;
+    }
     let start = parse_vtt_time(lhs.trim())?;
     let end_token = rhs.split_whitespace().next()?;
     let end = parse_vtt_time(end_token)?;
@@ -392,22 +423,36 @@ fn parse_timestamp_range(line: &str) -> Option<(f64, f64)> {
 
 /// 단일 VTT 타임스탬프를 초 단위 실수로 변환한다.
 fn parse_vtt_time(token: &str) -> Option<f64> {
-    let normalized = token.replace(',', ".");
-    let parts: Vec<&str> = normalized.split(':').collect();
-    match parts.as_slice() {
-        [mm, ss] => {
-            let m: f64 = mm.parse().ok()?;
-            let s: f64 = ss.parse().ok()?;
-            Some(m * 60.0 + s)
+    // WebVTT는 MM:SS.mmm 또는 HH:MM:SS.mmm(시간은 두 자리 이상)만 허용한다.
+    // 부호, 지수, 쉼표, 자릿수 오류, 60 이상의 분·초는 유효한 시간으로 정규화하지 않는다.
+    fn sexagesimal(field: &str) -> Option<u64> {
+        if field.len() != 2 || !field.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
-        [hh, mm, ss] => {
-            let h: f64 = hh.parse().ok()?;
-            let m: f64 = mm.parse().ok()?;
-            let s: f64 = ss.parse().ok()?;
-            Some(h * 3600.0 + m * 60.0 + s)
-        }
-        _ => None,
+        let value: u64 = field.parse().ok()?;
+        (value < 60).then_some(value)
     }
+
+    let parts: Vec<&str> = token.split(':').collect();
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [mm, ss] => (0u64, sexagesimal(mm)?, *ss),
+        [hh, mm, ss] if hh.len() >= 2 && hh.bytes().all(|b| b.is_ascii_digit()) => {
+            (hh.parse::<u64>().ok()?, sexagesimal(mm)?, *ss)
+        }
+        _ => return None,
+    };
+    let (ss, mmm) = seconds.split_once('.')?;
+    let seconds = sexagesimal(ss)?;
+    if mmm.len() != 3 || !mmm.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let millis: u64 = mmm.parse().ok()?;
+    let total_ms = hours.checked_mul(3600)?
+        .checked_add(minutes * 60)?
+        .checked_add(seconds)?
+        .checked_mul(1000)?
+        .checked_add(millis)?;
+    Some(total_ms as f64 / 1000.0)
 }
 
 /// 큐 라인에서 HTML/VTT 태그(`<...>`)를 제거하고 HTML 엔티티를 복원한다.
@@ -417,7 +462,7 @@ fn clean_cue_line(line: &str) -> String {
     for ch in line.chars() {
         match ch {
             '<' => in_tag = true,
-            '>' => in_tag = false,
+            '>' if in_tag => in_tag = false,
             _ if !in_tag => no_tags.push(ch),
             _ => {}
         }
@@ -425,15 +470,51 @@ fn clean_cue_line(line: &str) -> String {
     decode_entities(&no_tags)
 }
 
-/// 기본 HTML 엔티티를 텍스트로 복원한다.
-fn decode_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
+/// 엔티티를 원문에서 한 번만 읽는다. 복원된 문자열은 다시 엔티티로 해석하지 않는다.
+fn decode_entities(mut s: &str) -> String {
+    let mut decoded = String::with_capacity(s.len());
+    while let Some((prefix, rest)) = s.split_once('&') {
+        decoded.push_str(prefix);
+        // 제한된 길이만 검사해 잘못된 '&'가 반복되는 입력도 선형 시간으로 처리한다.
+        let semi = rest.bytes().take(24).position(|b| b == b';');
+        let entity = semi.and_then(|end| {
+            let name = &rest[..end];
+            let value = match name {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                "lrm" => Some('\u{200e}'),
+                "rlm" => Some('\u{200f}'),
+                _ => name.strip_prefix('#').and_then(|number| {
+                    let code = if let Some(hex) = number.strip_prefix('x').or_else(|| number.strip_prefix('X')) {
+                        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return None;
+                        }
+                        u32::from_str_radix(hex, 16).ok()?
+                    } else {
+                        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+                            return None;
+                        }
+                        number.parse::<u32>().ok()?
+                    };
+                    char::from_u32(code).filter(|c| !c.is_control() || c.is_whitespace())
+                }),
+            };
+            value.map(|c| (c, end))
+        });
+        if let Some((ch, end)) = entity {
+            decoded.push(ch);
+            s = &rest[end + 1..];
+        } else {
+            decoded.push('&');
+            s = rest;
+        }
+    }
+    decoded.push_str(s);
+    decoded
 }
 
 /// 연속 공백을 단일 공백으로 정규화한다.
@@ -448,15 +529,35 @@ mod tests {
     #[test]
     fn vtt_deduplicates_overlapping_cues_and_keeps_distant_repeats() {
         let vtt = b"WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n<c>\xec\xa7\x80\xea\xb8\x88</c> \xeb\xb0\xa9\xed\x8c\xa8\xeb\xa5\xbc\n\n00:00:01.980 --> 00:00:04.000\n\xeb\xb0\xa9\xed\x8c\xa8\xeb\xa5\xbc \xeb\x93\xa0\xeb\x8b\xa4\n\n00:00:10.000 --> 00:00:12.000\n\xeb\x93\xa0\xeb\x8b\xa4\n";
-        let out = merge_overlapping_cues(&parse_vtt(vtt).unwrap());
+        let out = merge_overlapping_cues(&parse_vtt(vtt, None).unwrap());
         assert_eq!(out, "지금 방패를 든다 든다");
     }
 
     #[test]
     fn vtt_broken_timestamp_returns_parse_error_not_empty() {
         let bad = b"WEBVTT\n\nbad:time --> also:bad\nhello\n";
-        let err = parse_vtt(bad).unwrap_err();
+        let err = parse_vtt(bad, None).unwrap_err();
         assert_eq!(err.code, "PARSE_ERROR");
+    }
+
+    #[test]
+    fn strict_timestamp_components_keep_valid_cues() {
+        assert_eq!(parse_vtt_time("59:59.123"), Some(3599.123));
+        assert_eq!(parse_vtt_time("100:00:00.000"), Some(360000.0));
+        for invalid in ["60:00.000", "00:60.000", "00:00:60.000", "0:01.000",
+                        "00:01.0000", "01:02,000", "99:99.999",
+                        "999999999999999999999:00:00.000"] {
+            assert_eq!(parse_vtt_time(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn entities_decode_nonrecursive_numeric_and_keep_malformed_literals() {
+        let sample = "&amp;#60; &#60; &#x3E; &quot; &unknown; &#x+41; &#+65; &#1;";
+        assert_eq!(
+            decode_entities(sample),
+            "&#60; < > \" &unknown; &#x+41; &#+65; &#1;"
+        );
     }
 
     #[test]
