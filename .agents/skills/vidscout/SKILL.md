@@ -1,6 +1,6 @@
 ---
 name: vidscout
-description: Find and inspect YouTube video references for software development, including app workflows, UI transitions, programming tutorials, and game feedback, when a question calls for video evidence.
+description: Search and inspect YouTube video references for app or game development (UI/UX workflows, transitions, gameplay/visual polish references, programming tutorials, and game feedback) when visual or video references help.
 ---
 
 # Research video references with VidScout
