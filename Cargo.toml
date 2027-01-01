@@ -1,0 +1,13 @@
+[package]
+name = "vidscout"
+version = "0.1.0"
+edition = "2021"
+description = "개발·게임 리서치용 고속 영상 검색 및 멀티모달 추출 CLI"
+
+[[bin]]
+name = "vidscout"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

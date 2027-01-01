@@ -1,0 +1,53 @@
+# .tools/ 는 setup.ps1, build.ps1, plan/ 만 Git에 포함하고 나머지는 전부 제외
+.tools/*
+!.tools/setup.ps1
+!.tools/build.ps1
+!.tools/plan/
+
+# Rust 빌드 산출물 및 백업·디버그 심볼
+/target/
+**/*.rs.bk
+*.pdb
+*.d
+*.rlib
+*.rmeta
+
+# OS·편집기·IDE 임시 및 설정 파일
+.DS_Store
+Thumbs.db
+desktop.ini
+*.lnk
+.vscode/
+.idea/
+.vs/
+*.swp
+*.swo
+*~
+*.bak
+*.orig
+
+# 실행 결과, 로그, 임시·부분 다운로드 파일
+runs/
+*.log
+*.tmp
+*.part
+*.crdownload
+
+# 대용량 미디어·오디오·모델·바이너리 산출물
+*.exe
+*.dll
+*.bin
+*.gguf
+*.mp4
+*.mkv
+*.webm
+*.avi
+*.mov
+*.wav
+*.mp3
+*.ogg
+*.m4a
+*.flac
+*.zip
+*.tar.gz
+*.7z

@@ -1,0 +1,24 @@
+# 2027-01-01 vidscout 구현·포터블 번들링·외부 감사(A-B-C-D) 반영 및 실측 보고
+
+- 포터블 번들(`.tools/portable/`): `vidscout.exe`, `yt-dlp.exe (2026.12.12)`, `ffmpeg.exe (9.1)`, `whisper-cli.exe + DLL (b5907)`, `models/ggml-base.bin (141.1MB)`.
+- 진입점: `.tools/setup.ps1`, `.tools/build.ps1`. `.gitignore`에서 `.tools/*` 제외 후 두 스크립트만 예외 포함(사용자 지시 우선).
+- A-B-C-D 반영 내역:
+  - **A (`src/capture.rs`, `src/cli.rs`, `src/types.rs`)**:
+    - 빈칸 `lavfi` 입력을 `r=1:d=1` + 모든 입력 `trim=end_frame=1,setpts=PTS-STARTPTS`로 제한해 누락 칸 뒤 정상 장면이 검게 밀리는 버그 수정.
+    - `format_selector`의 모든 대체 선택에 해상도 상한(`scan <= 480`, `zoom <= 720`) 유지(자동 1080p 전환 차단).
+    - 길이 무관 캡처 옵션(`width < 256 || > 3840`, `max-frames`, `zoom` 경계 누락 등)을 `cli.rs`에서 도구 호출·폴더 생성 전 사전 거절.
+    - 시트·스프라이트 파일별 이미지 매직 바이트(JPEG/PNG/WebP) 검증(`is_valid_image_bytes`/`is_valid_image_file`) 적용.
+  - **B (`src/http.rs`)**:
+    - `is_matching_zero_range`로 `Content-Range`가 요청 범위(`bytes 0-1/...` 또는 `0-0/...`)와 일치하는지 엄격 검사(`bytes 100-101/999` 거절).
+    - `https://` `curl.exe` Range 프로브에 `--max-filesize 65536`을 적용하고 초과(exit 63) 시 즉시 비-Range(200)로 판정해 전체 다운로드 차단.
+  - **C (`src/storyboard.rs`, `src/prep.rs`)**:
+    - `compute_fragment_schedule`로 다운로드 전 원본 순서 기준 시간표와 추정(`approximate`) 전파를 먼저 확정해 중간 조각 실패 시 뒤쪽 시각 밀림 방지.
+    - 비-이미지 응답 거절 및 `prep.rs`의 `auto`/`code`/단독 보드 판정과 `.all()` 매직 바이트 검증 통합.
+  - **D (`src/captions.rs`, `src/stt.rs`)**:
+    - 미지원 자막 형식(`UNSUPPORTED_CAPTION_FORMAT`) 및 깨진 VTT 타임스탬프 행(`PARSE_ERROR`)을 `Absent`와 분리해 불필요한 STT 실행 차단.
+    - `stt::filter_speech_transcript`로 `[...]`, `(...)`, `*...*`, `♪` 등 효과음·비발화 표기 제거 및 4회 이상 반복 환각 축약, 실제 발화가 없으면 `STT_NO_SPEECH` 반환.
+- 검증 결과:
+  - 릴리스 빌드 경고 0건
+  - Rust 단위 테스트 14/14 통과 (`capture` 3, `http` 2, `storyboard` 2, `process` 1, `captions` 3, `stt` 3)
+  - 통합 테스트 9종 전부 통과 (`portable`, `cli`, `search`, `captions`, `stt`, `storyboard`, `capture`, `prep`, `real`)
+  - 실제 FFmpeg 2×2 시트에서 첫 칸/둘째 칸 누락 시 뒤쪽 정상 칸 픽셀 생존 검증(`REAL_MISS_MISS_FIRST_OK`, `REAL_MISS_MISS_SECOND_OK`) 통과
